@@ -1,0 +1,21 @@
+[Unit]
+Description=Ayla Smart Money Hunter (paper only)
+After=network-online.target
+Wants=network-online.target
+[Service]
+Type=simple
+User=pi
+WorkingDirectory=/home/pi/ayla_smart_money_hunter
+Environment=AYLA_HOST=0.0.0.0
+Environment=AYLA_PORT=8104
+Environment=AYLA_CAPITAL=200
+Environment=AYLA_ORDER=25
+Environment=AYLA_SCAN_INTERVAL=90
+ExecStart=/home/pi/ayla_smart_money_hunter/.venv/bin/python /home/pi/ayla_smart_money_hunter/run_server.py
+Restart=on-failure
+RestartSec=15
+Nice=5
+MemoryMax=400M
+NoNewPrivileges=true
+[Install]
+WantedBy=multi-user.target
