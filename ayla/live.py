@@ -2,6 +2,7 @@
 import json, os, sqlite3, time, threading
 from contextlib import contextmanager
 from pathlib import Path
+from uuid import uuid4
 from copy import deepcopy
 from collections import Counter
 from math import isfinite
@@ -12,7 +13,7 @@ from .engine import Engine, STRATEGIES, PAPER_STRATEGIES, Settings
 from .intelligence import (wallet_groups, adaptive_wallets, market_regimes, dimensions,
                            latency, MIN_ADAPTIVE_TRADES, MIN_ADAPTIVE_PF)
 
-VERSION="1.1.0"
+VERSION="1.1.1"
 DAY=86_400_000
 HISTORY_LIMIT=2000
 
@@ -46,7 +47,7 @@ class Lab:
         self.root=Path(root);self.root.mkdir(parents=True,exist_ok=True)
         self.db=self.root/"paper.sqlite3";self.snapshot=Path(snapshot);self.interval=interval;self.client=Client()
         self.max_entry_age_seconds=max(1,int(max_entry_age_seconds))
-        self.lock=threading.RLock();self.stop=threading.Event();self.thread=None
+        self.lock=threading.RLock();self.scan_mutex=threading.Lock();self.stop=threading.Event();self.thread=None
         self.status={"state":"starting","last_scan":None,"errors":{},"api_requests":0}
         self.settings=settings or Settings()
         with self.connect() as db:
@@ -115,6 +116,9 @@ class Lab:
                 c.execute("DELETE FROM scans WHERE t<?",(d[0]-90*DAY,))
 
     def scan(self):
+        with self.scan_mutex:
+            self._scan()
+    def _scan(self):
         with self.lock:
             work=deepcopy(self.state);self.status["state"]="scanning"
         start=int(time.time()*1000);detected=[];errors={};wallets=self.wallets(work);backlog=[]
@@ -196,7 +200,8 @@ class Lab:
         for key,s in work["engines"].items():
             en=Engine.restore(s)
             if key=="adaptive_copy":en.groups={**work["groups"],"adaptive":selected}
-            en.tick(now,prices,accepted,funding)
+            own=[e for e in accepted if e["kind"]=="close" or e["t"]>=(en.started_at or 0)]
+            en.tick(now,prices,own,funding)
             en.equity=en.equity[-3000:];en.trades=en.trades[-2000:]
             work["engines"][key]=en.snapshot()
         by_wallet={w:[] for w in wallets}
@@ -249,12 +254,73 @@ class Lab:
                 "gaps":gaps[-30:][::-1],"gap_count":len(gaps),"gap_seconds":round(sum(x["seconds"] for x in gaps),2),
                 "last_scan_age_seconds":round(max(0,now-rows[-1][0])/1000,2) if rows else None}
 
-    def view(self):
+    def reset_paper(self, strategy, confirmation):
+        """Reset explicitly requested visible portfolios only; preserve shadow data and cursors.
+        Refuse while scanning to prevent a pre-reset state from being written afterwards.
+        """
+        if confirmation!="RESET":raise ValueError("confirmation must be RESET")
+        if strategy!="all" and strategy not in PAPER_STRATEGIES:raise ValueError("unknown strategy")
+        if not self.scan_mutex.acquire(blocking=False):raise RuntimeError("scan in progress; retry after completion")
+        try:
+            with self.lock:
+                work=deepcopy(self.state)
+                names=list(work["engines"]) if strategy=="all" else [strategy]
+                if not all(n in work["engines"] for n in names):raise ValueError("unknown engine")
+                now=int(time.time()*1000)
+                # Atomic SQLite backup before changing any positions or stats.
+                directory=self.root/"reset_backups";directory.mkdir(exist_ok=True)
+                backup=directory/f"paper-before-reset-{now}-{uuid4().hex[:8]}.sqlite3"
+                try:
+                    with self.connect() as src:
+                        dst=sqlite3.connect(backup)
+                        try:src.backup(dst)
+                        finally:dst.close()
+                    for n in names:
+                        en=Engine(n,work["groups"],self.settings);en.started_at=now
+                        if n=="adaptive_copy":en.groups={**work["groups"],"adaptive":work["adaptive"]}
+                        en.equity=[[now,self.settings.capital]]
+                        work["engines"][n]=en.snapshot()
+                    work.setdefault("reset_log",[]).append({"at":now,"scope":strategy,"backup":backup.name})
+                    work["reset_log"]=work["reset_log"][-20:]
+                    self.persist(work);self.state=work
+                except Exception:
+                    # Existing committed state remains untouched if backup/reset fails.
+                    raise
+                return {"ok":True,"reset":names,"backup":backup.name,"started_at":now}
+        finally:self.scan_mutex.release()
+
+    @staticmethod
+    def trade_page(engine,page=1,page_size=20,coin="all",direction="all",result="all",sort="latest"):
+        rows=list(engine.trades)
+        rows=[t for t in rows if (coin=="all" or t["coin"]==coin)
+              and (direction=="all" or ("LONG" if t["side"]==1 else "SHORT")==direction)
+              and (result=="all" or result=="win" and t["pnl"]>0 or result=="loss" and t["pnl"]<0
+                   or result=="flat" and t["pnl"]==0)]
+        if sort=="pnl_desc":rows.sort(key=lambda t:(t["pnl"],t["end"]),reverse=True)
+        elif sort=="pnl_asc":rows.sort(key=lambda t:(t["pnl"],t["end"]))
+        elif sort=="oldest":rows.sort(key=lambda t:t["end"])
+        else:rows.sort(key=lambda t:t["end"],reverse=True)
+        pages=max(1,(len(rows)+page_size-1)//page_size);page=min(max(1,page),pages)
+        return {"strategy":engine.name,"items":rows[(page-1)*page_size:page*page_size],
+                "page":page,"page_size":page_size,"pages":pages,"filtered_count":len(rows),
+                "filtered_pnl":round(sum(t["pnl"] for t in rows),8),
+                "total_retained":len(engine.trades),"lifetime_trades":engine.closed_count,
+                "coins":sorted({t["coin"] for t in engine.trades}),
+                "filters":{"coin":coin,"direction":direction,"result":result,"sort":sort}}
+
+    def view(self,strategy=None,page=1,page_size=20,coin="all",direction="all",result="all",sort="latest"):
         with self.lock:
             state=deepcopy(self.state);status=deepcopy(self.status)
         engines={k:Engine.restore(s) for k,s in state["engines"].items()}
-        return {"mode":"paper_only","status":status,"created":state["created"],"rank_cutoff":state["rank_cutoff"],"groups":state["groups"],"ranking":state["ranking"],
-          "strategies":[en.summary() for en in engines.values()],"positions":{k:list(en.positions.values()) for k,en in engines.items()},
+        summaries=[en.summary() for en in engines.values()]
+        active=[s for s in summaries if s["trades"] or s["open_positions"]]
+        best=max(active,key=lambda s:s["pnl"]) if active else None
+        if strategy is not None and strategy not in engines:raise ValueError("unknown strategy")
+        selected=strategy or (best["strategy"] if best else next(iter(engines)))
+        return {"mode":"paper_only","version":VERSION,"best_strategy":best["strategy"] if best else None,
+          "selected_strategy":selected,"trade_page":self.trade_page(engines[selected],page,page_size,coin,direction,result,sort),
+          "reset_log":state.get("reset_log",[]),"status":status,"created":state["created"],"rank_cutoff":state["rank_cutoff"],"groups":state["groups"],"ranking":state["ranking"],
+          "strategies":summaries,"positions":{k:en.position_views() for k,en in engines.items()},
           "curves":{k:en.equity[-720:] for k,en in engines.items()},"trades":{k:en.trades[-100:][::-1] for k,en in engines.items()},
           "signals":state["signals"][::-1],"settings":state["settings"],"db_bytes":sum(p.stat().st_size for p in self.root.glob("paper.sqlite3*") if p.is_file())}
 

@@ -1,7 +1,9 @@
 import os, json
 from pathlib import Path
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Query, Request
+from pydantic import BaseModel
+from typing import Literal
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from ayla.live import Lab, VERSION
@@ -24,12 +26,30 @@ async def lifespan(app):
 app=FastAPI(title="Ayla Smart Money Hunter",version=VERSION,lifespan=lifespan)
 app.mount("/static",StaticFiles(directory=ROOT/"static"),name="static")
 @app.get("/",include_in_schema=False)
-def index():return FileResponse(ROOT/"static/index.html")
+def index():return FileResponse(ROOT/"static/index.html",headers={"Cache-Control":"no-store"})
 @app.get("/api/health")
 def health():
     return {"service":"ayla-smart-money-hunter","mode":"paper","version":VERSION,"state":LAB.status["state"] if LAB else "starting"}
 @app.get("/api/paper")
-def paper():return LAB.view()
+def paper(strategy:str|None=None,page:int=Query(1,ge=1),page_size:int=Query(20,ge=1,le=100),
+          coin:str="all",direction:Literal["all","LONG","SHORT"]="all",
+          result:Literal["all","win","loss","flat"]="all",
+          sort:Literal["latest","oldest","pnl_desc","pnl_asc"]="latest"):
+    try:return LAB.view(strategy,page,page_size,coin,direction,result,sort)
+    except ValueError as e:raise HTTPException(400,str(e))
+class PaperReset(BaseModel):
+    strategy:str
+    confirmation:str
+@app.post("/api/paper/reset")
+def reset_paper(body:PaperReset,request:Request):
+    # Same-origin browser protection; app is a trusted-LAN-only interface, not authenticated.
+    origin=request.headers.get("origin")
+    if origin and origin.rstrip("/")!=str(request.base_url).rstrip("/"):
+        raise HTTPException(403,"Origin not allowed")
+    try:return LAB.reset_paper(body.strategy,body.confirmation)
+    except ValueError as e:raise HTTPException(400,str(e))
+    except RuntimeError as e:raise HTTPException(409,str(e))
+
 @app.get("/api/intelligence")
 def intelligence():return LAB.intelligence()
 @app.get("/api/backtest")

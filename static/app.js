@@ -5,6 +5,14 @@ const el=id=>document.getElementById(id), esc=x=>String(x??"—").replace(/[&<>"
  tone=x=>x>0?"positive":x<0?"negative":"neutral", date=x=>x?new Date(x).toLocaleString("uk-UA",{timeZone:"Europe/Kyiv"}):"—",
  addr=x=>x?x.slice(0,8)+"…"+x.slice(-6):"—";
 let tab="paper",paper=null,back=null,intel=null,selected="direct",dimension="coin",busy=false,error="";
+let paperSelected=null,backSelected="direct",intelSelected="direct",paperPage=1,pageSize=20,tradeCoin="all",tradeDirection="all",tradeResult="all",tradeSort="latest",strategySort="pnl",resetBusy=false,actionMessage="";
+const signedMoney=(x,d=2)=>x==null?"—":(x<0?"−":x>0?"+":"")+"$"+num(Math.abs(x),d);
+const paperQuery=()=>{const p=new URLSearchParams({page:String(paperPage),page_size:String(pageSize),coin:tradeCoin,direction:tradeDirection,result:tradeResult,sort:tradeSort});if(paperSelected)p.set("strategy",paperSelected);return p.toString()};
+function pickPaper(id,jump=false){paperSelected=id;selected=id;paperPage=1;tradeCoin="all";tradeDirection="all";tradeResult="all";render();if(jump)el("strategy-detail")?.scrollIntoView({behavior:"smooth",block:"start"});refresh()}
+const option=(value,label,current)=>'<option value="'+esc(value)+'" '+(value===current?"selected":"")+'>'+esc(label)+'</option>';
+const directionLabel=x=>x===1?"LONG":"SHORT";
+const reasonLabel=x=>({leader_exit:"Вихід лідера",SL:"Stop Loss",TP:"Take Profit",end:"Кінець тесту"})[x]||x;
+const pct=x=>num(x)+"%";
 const $=s=>document.querySelector(s);
 async function fetchJson(path){const r=await fetch(path,{cache:"no-store"});if(!r.ok)throw new Error(path+" ("+r.status+")");return r.json()}
 function kpi(label,value,sub="",cls=""){return '<div class="kpi"><h3>'+esc(label)+'</h3><div class="big '+cls+'">'+esc(value)+'</div><div class="sub">'+esc(sub)+'</div></div>'}
@@ -21,17 +29,103 @@ function draw(d){const canvas=el("chart");if(!canvas)return;const a=d.curves[sel
  for(let i=0;i<=4;i++){const y=top+(bottom-top)*i/4;ctx.strokeStyle="#26344e";ctx.beginPath();ctx.moveTo(left,y);ctx.lineTo(right,y);ctx.stroke();ctx.fillText("$"+num(max-(max-min)*i/4,2),4,y+4)}
  ctx.strokeStyle="#7ce0b6";ctx.lineWidth=2;ctx.beginPath();a.forEach((p,i)=>{const x=left+(right-left)*(p[0]-a[0][0])/Math.max(a.at(-1)[0]-a[0][0],1),y=top+(bottom-top)*(max-p[1])/(max-min);(i===0||(tab==="paper"&&p[0]-a[i-1][0]>300000))?ctx.moveTo(x,y):ctx.lineTo(x,y)});ctx.stroke();
  ctx.fillStyle="#9eacc7";ctx.fillText(new Date(a[0][0]).toLocaleDateString("uk-UA"),left,h-5);const end=new Date(a.at(-1)[0]).toLocaleDateString("uk-UA");ctx.fillText(end,Math.max(left,right-ctx.measureText(end).width),h-5)}
+function paperOverview(d){
+ const active=d.strategies.filter(x=>x.trades>0||x.open_positions>0);
+ const best=d.strategies.find(x=>x.strategy===d.best_strategy)||[...active].sort((a,b)=>b.pnl-a.pnl)[0];
+ const current=d.strategies.find(x=>x.strategy===paperSelected)||best||d.strategies[0];
+ if(!current)return panel("Paper","<p>Немає портфелів.</p>");
+ paperSelected=current.strategy;selected=current.strategy;
+ const rows=[...d.strategies].sort((a,b)=>{
+  if(strategySort==="name")return a.label.localeCompare(b.label,"uk");
+  if(strategySort==="trades")return b.trades-a.trades;
+  if(strategySort==="dd")return a.max_dd_pct-b.max_dd_pct;
+  const aActive=Boolean(a.trades||a.open_positions),bActive=Boolean(b.trades||b.open_positions);
+  return Number(bActive)-Number(aActive)||b.pnl-a.pnl;
+ });
+ const bestBox=best?'<div class="best-card"><div><span class="eyebrow">ЛІДЕР СЕРЕД АКТИВНИХ</span><strong>'+esc(best.label)+'</strong></div><div><strong class="'+tone(best.pnl)+'">'+esc(signedMoney(best.pnl))+'</strong><small>Сумарний PnL</small></div><button class="subtle" id="best-strategy" data-id="'+esc(best.strategy)+'">Відкрити ↗</button></div>':'<div class="best-card"><div><strong>Очікуємо перші угоди</strong><small>11 незалежних paper-портфелів</small></div></div>';
+ let out='<div class="paper-heading"><div><h2>Paper-портфелі</h2><p class="muted">Окремий банк для кожної стратегії · '+esc(d.status.wallets??new Set(Object.values(d.groups).flat()).size)+' адрес під моніторингом</p></div>'+bestBox+'</div>';
+ const comparison='<section class="panel strategies-panel"><div class="panel-top"><h2>Порівняння стратегій</h2><label class="control-label">Сортування <select id="strategy-sort">'+option("pnl","PnL: активні першими",strategySort)+option("trades","Кількість угод",strategySort)+option("dd","Мін. просадка",strategySort)+option("name","Назва",strategySort)+'</select></label></div>'+
+ table(["Стратегія","Equity","PnL заг. $","Закриті $","Відкриті $","ROI","Закр. / відкр.","Win rate","Просадка"],rows.map(s=>{
+   const chosen=s.strategy===paperSelected;
+   const tags=(s.strategy===best?.strategy?' <span class="leader-tag">Лідер</span>':'')+(!s.trades&&!s.open_positions?' <span class="muted">Без угод</span>':'');
+   const cells=['<button class="strategy-link'+(chosen?' chosen':'')+'" data-strategy="'+esc(s.strategy)+'" aria-pressed="'+chosen+'">'+esc(s.label)+tags+'</button>',esc(money(s.equity)),pnl(s.pnl),pnl(s.realized_pnl),pnl(s.open_pnl),pnl(s.roi_pct,"%"),esc(s.trades+" / "+s.open_positions),esc(s.win_rate==null?"—":pct(s.win_rate)),esc(pct(s.max_dd_pct))];
+   return '<tr class="'+(chosen?'selected-row':'')+'">'+cells.map(x=>'<td>'+x+'</td>').join("")+'</tr>';
+ }))+'<p class="note">Обери стратегію в таблиці — її показники, графік і журнал зміняться разом. Портфелі стартували в різні дати.</p></section>';
+ const c=current,open=d.positions[c.strategy]||[];
+ out+='<section id="strategy-detail" class="panel detail-panel"><div class="detail-title"><div><span class="eyebrow">ОБРАНА СТРАТЕГІЯ</span><h2>'+esc(c.label)+'</h2><p class="muted">Початок: '+esc(date(c.started_at))+' · Стартовий банк '+esc(money(c.capital))+'</p></div><select id="strategy" aria-label="Обрана стратегія">'+d.strategies.map(s=>option(s.strategy,s.label,paperSelected)).join("")+'</select></div>'+
+ '<div class="kpis focused-kpis">'+kpi("Equity",money(c.equity),"Поточна вартість портфеля")+
+ kpi("Сумарний PnL",signedMoney(c.pnl),"Закриті + відкриті",tone(c.pnl))+
+ kpi("Закриті угоди",signedMoney(c.realized_pnl),c.trades+" завершених",tone(c.realized_pnl))+
+ kpi("Відкриті позиції",signedMoney(c.open_pnl),c.open_positions+" позицій · за ціною спостереження",tone(c.open_pnl))+'</div>'+
+ '<div class="pnl-equation"><span><small>Закритий PnL</small><b class="'+tone(c.realized_pnl)+'">'+esc(signedMoney(c.realized_pnl,4))+'</b></span><span class="operator">+</span><span><small>Відкритий PnL</small><b class="'+tone(c.open_pnl)+'">'+esc(signedMoney(c.open_pnl,4))+'</b></span><span class="operator">=</span><span><small>Сумарний PnL</small><b class="'+tone(c.pnl)+'">'+esc(signedMoney(c.pnl,4))+'</b></span></div>'+
+ '<p class="note">Закриті угоди: PnL після сплачених комісій і funding. Відкриті позиції: оцінка за останньою доступною ціною з комісією входу та funding, без майбутньої комісії виходу. Суми в таблицях можуть відрізнятися на копійки через округлення.</p>'+
+ (Math.abs(c.accounting_delta||0)>0.0001?'<p class="error">Розбіжність обліку: '+esc(signedMoney(c.accounting_delta,6))+'</p>':'')+
+ '<div class="detail-grid summary-grid">'+[['ROI',pct(c.roi_pct)],['Win rate',c.win_rate==null?"—":pct(c.win_rate)],['Макс. просадка',pct(c.max_dd_pct)],['Profit Factor',c.profit_factor==null?(c.trades>0&&c.realized_pnl>0?"Без збитків":"—"):num(c.profit_factor)],['Комісії',money(c.fees)],['Funding',signedMoney(c.funding,4)],['Сигнали',c.signals],['Баланс без нереаліз. PnL',money(c.cash_balance)]].map(([k,v])=>'<p>'+esc(k)+': <strong>'+esc(v)+'</strong></p>').join("")+'</div>'+
+ '<div class="chart-title"><h3>Динаміка equity · '+esc(c.label)+'</h3><span class="muted">Час за Києвом</span></div><canvas id="chart" class="chart" aria-label="Графік equity"></canvas></section>';
+ out+=comparison;
+ out+=panel("Відкриті позиції · "+c.label,open.length?table(["Монета","Напрям","Відкрито","Ціна входу","Поточна ціна","Номінал","PnL відкритий, $","Funding, $","Гаманець"],open.map(p=>tr([esc(p.coin),esc(directionLabel(p.side)),esc(date(p.t)),esc(num(p.entry,4)),esc(num(p.mark_price,4)),esc(money(p.notional)),pnl(p.net_pnl),pnl(p.funding),'<span title="'+esc(p.wallet)+'">'+esc(addr(p.wallet))+'</span>']))):'<p class="empty">Немає відкритих позицій.</p>');
+ out+=paperTradeJournal(d,c);
+ out+='<section class="panel reset-panel"><div><h2>Скидання paper-статистики</h2><p class="note">За потреби почни новий експеримент. Скидання створює резервну копію SQLite, не видаляє рейтинг гаманців, shadow-статистику чи історичний бек-тест.</p></div><div class="reset-actions"><button id="reset-selected" class="danger-button" '+(resetBusy?"disabled":"")+'>Скинути обрану стратегію</button><button id="reset-all" class="danger-button" '+(resetBusy?"disabled":"")+'>Скинути всі портфелі</button></div>'+(actionMessage?'<p class="note" role="status">'+esc(actionMessage)+'</p>':'')+'</section>';
+ return out;
+}
+function paperTradeJournal(d,c){
+ const p=d.trade_page;
+ const ready=p?.strategy===c.strategy&&p.filters.coin===tradeCoin&&p.filters.direction===tradeDirection&&p.filters.result===tradeResult&&p.filters.sort===tradeSort&&p.page===paperPage&&p.page_size===pageSize;
+ const coins=p?.strategy===c.strategy?p.coins:[];
+ const options=[...new Set([...coins,...(tradeCoin!=="all"?[tradeCoin]:[])])];
+ let html='<section class="panel journal" id="journal"><div class="panel-top"><div><h2>Закриті угоди · '+esc(c.label)+'</h2><p class="muted">Всього '+esc(c.trades)+' · збережено '+esc(c.retained_trades??0)+' · сума закритого PnL '+esc(signedMoney(c.realized_pnl,4))+'</p></div></div>'+
+ '<div class="trade-filters">'+
+ '<label class="control-label">Монета<select id="trade-coin">'+option("all","Усі монети",tradeCoin)+options.map(x=>option(x,x,tradeCoin)).join("")+'</select></label>'+
+ '<label class="control-label">Напрям<select id="trade-direction">'+option("all","Усі",tradeDirection)+option("LONG","LONG",tradeDirection)+option("SHORT","SHORT",tradeDirection)+'</select></label>'+
+ '<label class="control-label">Результат<select id="trade-result">'+option("all","Усі",tradeResult)+option("win","Прибуткові",tradeResult)+option("loss","Збиткові",tradeResult)+option("flat","Нульові",tradeResult)+'</select></label>'+
+ '<label class="control-label">Сортування<select id="trade-sort">'+option("latest","Новіші",tradeSort)+option("oldest","Старіші",tradeSort)+option("pnl_desc","PnL ↓",tradeSort)+option("pnl_asc","PnL ↑",tradeSort)+'</select></label>'+
+ '<label class="control-label">На сторінці<select id="page-size">'+[10,20,50,100].map(n=>option(String(n),String(n),String(pageSize))).join("")+'</select></label></div>';
+ if(c.omitted_trades>0)html+='<p class="note">Через ліміт зберігання '+esc(c.omitted_trades)+' старих угод відсутні у журналі. Їхній PnL '+esc(signedMoney(c.omitted_pnl,4))+' залишається в загальному показнику.</p>';
+ if(!ready)return html+'<p class="empty">Завантаження історії обраної стратегії…</p></section>';
+ html+='<div class="filtered-total"><span>Знайдено '+esc(p.filtered_count)+' угод</span><span>Сума відфільтрованих угод: <b class="'+tone(p.filtered_pnl)+'">'+esc(signedMoney(p.filtered_pnl,4))+'</b></span></div>';
+ html+=p.items.length?table(["Монета","Напрям","Відкриття","Закриття","Вхід","Вихід","PnL $","Комісії $","Funding $","Причина","Гаманець"],p.items.map(t=>tr([esc(t.coin),esc(directionLabel(t.side)),esc(date(t.start)),esc(date(t.end)),esc(num(t.entry,4)),esc(num(t.exit,4)),pnl(t.pnl),esc(num(t.fees,4)),pnl(t.funding),esc(reasonLabel(t.reason)),'<span title="'+esc(t.wallet)+'">'+esc(addr(t.wallet))+'</span>']))):'<p class="empty">Немає угод за вибраним фільтром.</p>';
+ html+='<div class="pagination"><button id="page-prev" '+(p.page<=1?'disabled':'')+'>← Попередня</button><span>Сторінка '+esc(p.page)+' / '+esc(p.pages)+'</span><button id="page-next" '+(p.page>=p.pages?'disabled':'')+'>Наступна →</button></div>';
+ return html+'</section>';
+}
+async function resetPaper(scope){
+ if(resetBusy)return;
+ const label=scope==="all"?"ВСІ paper-портфелі":paper?.strategies.find(s=>s.strategy===scope)?.label||scope;
+ const confirmation=window.prompt("Скинути "+label+"? Закриті та відкриті paper-угоди обраного обсягу буде очищено, баланс повернеться до початкового. Створюється резервна копія. Для підтвердження введи RESET");
+ if(confirmation!=="RESET")return;
+ resetBusy=true;actionMessage="Створюється резервна копія…";render();
+ try{
+  const response=await fetch("/api/paper/reset",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({strategy:scope,confirmation})});
+  const body=await response.json();
+  if(!response.ok)throw Error(response.status===409?"Сканування триває. Спробуй після завершення циклу.":body.detail||response.status);
+  actionMessage="Скинуто портфелів: "+body.reset.length+". Резервна копія: "+body.backup;paperPage=1;tradeCoin="all";tradeDirection="all";tradeResult="all";
+ }catch(e){actionMessage="Не скинуто: "+e.message}
+ finally{resetBusy=false;render();refresh()}
+}
+function attachPaperControls(){
+ document.querySelectorAll("[data-strategy]").forEach(b=>b.onclick=()=>pickPaper(b.dataset.strategy,true));
+ const best=el("best-strategy");if(best)best.onclick=()=>pickPaper(best.dataset.id,true);
+ const select=el("strategy");if(select)select.onchange=()=>pickPaper(select.value);
+ const ss=el("strategy-sort");if(ss)ss.onchange=()=>{strategySort=ss.value;render()};
+ const handlers={"trade-coin":v=>tradeCoin=v,"trade-direction":v=>tradeDirection=v,"trade-result":v=>tradeResult=v,"trade-sort":v=>tradeSort=v,"page-size":v=>pageSize=Number(v)};
+ Object.entries(handlers).forEach(([id,handle])=>{const node=el(id);if(node)node.onchange=()=>{handle(node.value);paperPage=1;render();refresh()}});
+ const prev=el("page-prev"),next=el("page-next");if(prev)prev.onclick=()=>{paperPage=Math.max(1,paperPage-1);render();refresh()};if(next)next.onclick=()=>{paperPage++;render();refresh()};
+ const reset=el("reset-selected"),all=el("reset-all");if(reset)reset.onclick=()=>resetPaper(paperSelected);if(all)all.onclick=()=>resetPaper("all");
+}
 function render(){
  const d=tab==="backtest"?back:paper;
+ if(tab==="backtest")selected=backSelected;
+ else if(tab==="intelligence")selected=intelSelected;
+ else if(tab==="paper"&&paperSelected)selected=paperSelected;
  if(d?.strategies&&!d.strategies.some(x=>x.strategy===selected))selected=d.strategies[0]?.strategy||"direct";
  const s=paper?.status?.state;el("state").textContent=s==="ok"?"● Сканер активний":s==="partial"?"● Часткові дані":s==="error"?"● Помилка API":s==="scanning"?"● Сканування":"● Очікування";
  el("notice").textContent=error|| (tab==="backtest"?"Історичний replay: окремі $200 для кожної стратегії; не прогноз прибутку.": "Paper: ціни спостереження, реальні ордери вимкнено. Останнє сканування: "+date(paper?.status?.last_scan));
  if(!d){el("content").innerHTML='<div class="panel">Дані ще не завантажені.</div>';return}
  let html="";
- if(tab==="backtest"||tab==="paper"){
+ if(tab==="paper"){html=paperOverview(d)}
+ else if(tab==="backtest"){
   const active=d.strategies.filter(x=>x.trades>0||x.open_positions>0);
-  const best=[...(active.length?active:d.strategies)].sort((a,b)=>b.pnl-a.pnl)[0], isBack=tab==="backtest";
-  html='<div class="kpis">'+kpi("Банк / стратегія",money(best.capital),"Незалежні портфелі")+kpi("Найкращий PnL",active.length?signed(best.pnl)+" $":"—",active.length?best.label:"Угод ще немає",active.length?tone(best.pnl):"neutral")+kpi("Угоди",best.trades,"Найкраща стратегія")+
+  const best=[...(active.length?active:d.strategies)].sort((a,b)=>b.pnl-a.pnl)[0], current=d.strategies.find(x=>x.strategy===selected)||best, isBack=tab==="backtest";
+  html='<div class="kpis">'+kpi("Банк / стратегія",money(current.capital),"Незалежні портфелі")+kpi("PnL обраної",signedMoney(current.pnl),current.label,tone(current.pnl))+kpi("Угоди обраної",current.trades,current.label)+
    kpi(isBack?"Гаманці отримано":"Гаманці в моніторингу",isBack?d.received_wallets:paper.status.wallets??new Set(Object.values(paper.groups).flat()).size,isBack?"З "+d.requested_wallets:"Рейтинг: "+date(paper.rank_cutoff))+"</div>";
   if(isBack)html+=panel("Період дослідження",'<p>Навчання: '+esc(date(d.start))+' — '+esc(date(d.split))+'</p><p>Тест: '+esc(date(d.split))+' — '+esc(date(d.end))+'</p><p class="note">5-хв. свічки · затримка ≥ '+esc(d.delay_min_seconds)+' с · комісія '+esc(num(d.config.fee*100,3))+'% за сторону · прослизання '+esc(num(d.config.slippage*100,3))+'%.</p><p class="note">Вибірка з поточного лідерборду, а не історичного складу; можливе зміщення. Обмежена історія fill; результати не є гарантією.</p>');
   else html+=panel("Режим роботи",'<p>Початкові 8 стратегій збережено. Нові портфелі стартують окремо у v1.1; порівнюйте результати з урахуванням дати старту.  Adaptive Copy оновлює список за завершеними shadow-угодами попереднього циклу. Застарілі входи блокуються.</p>');
@@ -47,16 +141,29 @@ function render(){
  }else{
  html=panel("Стан сервісу",'<p>Режим: paper only · SQLite: '+esc(num(d.db_bytes/1048576,2))+' MB</p><p>Запити API: '+esc(d.status.api_requests)+'</p><p>Останнє сканування: '+esc(date(d.status.last_scan))+'</p><a class="action" href="/api/diagnostics/download">Завантажити JSON</a><p class="note" style="margin-top:12px">'+esc(JSON.stringify(d.status.errors||{}))+'</p>');
  }
- el("content").innerHTML=html;const select=el("strategy");if(select){select.onchange=()=>{selected=select.value;render()};draw(d)}
+ el("content").innerHTML=html;
+ if(tab==="paper"){attachPaperControls();draw(d)}
+ else {const select=el("strategy");if(select){select.onchange=()=>{selected=select.value;if(tab==="backtest")backSelected=selected;else intelSelected=selected;render()};if(tab==="backtest")draw(d)}}
  const ds=el("dimension");if(ds)ds.onchange=()=>{dimension=ds.value;render()};
 }
-async function refresh(){if(busy)return;busy=true;let errors=[];try{
- const data=await Promise.allSettled([fetchJson("/api/paper"),!back?fetchJson("/api/backtest"):Promise.resolve(back),tab==="intelligence"?fetchJson("/api/intelligence"):Promise.resolve(intel)]);
- if(data[0].status==="fulfilled")paper=data[0].value;else errors.push("Paper: "+data[0].reason.message);
+let queuedRefresh=false;
+async function refresh(){
+ if(busy){queuedRefresh=true;return}
+ busy=true;const requested=paperQuery(),requestedTab=tab;let errors=[];
+ try{
+ const data=await Promise.allSettled([fetchJson("/api/paper?"+requested),!back?fetchJson("/api/backtest"):Promise.resolve(back),requestedTab==="intelligence"?fetchJson("/api/intelligence"):Promise.resolve(intel)]);
+ if(data[0].status==="fulfilled"){
+   paper=data[0].value;
+   if(requested===paperQuery()){
+     if(paperSelected===null)paperSelected=paper.selected_strategy;
+     if(paper.trade_page)paperPage=paper.trade_page.page;
+   }
+ }else errors.push("Paper: "+data[0].reason.message);
  if(data[1].status==="fulfilled")back=data[1].value;else if(tab==="backtest")errors.push("Бек-тест: "+data[1].reason.message);
  if(data[2].status==="fulfilled")intel=data[2].value;else if(tab==="intelligence")errors.push("Intelligence: "+data[2].reason.message);
  error=errors.join(" · ");
- }finally{busy=false;render()}}
+ }finally{busy=false;render();if(queuedRefresh){queuedRefresh=false;refresh()}}
+}
 const disposition=x=>({eligible:"Прийнято до фільтрів",exit:"Вихід",stale:"Застарілий",backlog:"Доганяння історії",same_scan_roundtrip:"Закрито в тому ж циклі"})[x]||"v1.0";
 const regimeLabel=x=>({up:"Зростання",down:"Падіння",flat:"Флет",unknown:"Невідомий"})[x]||x;
 const dimNames={coin:"Монета",wallet:"Гаманець",direction:"Напрям",regime:"Режим ринку",entry_delay:"Затримка входу (с)",exit_delay:"Затримка виходу (с)"};

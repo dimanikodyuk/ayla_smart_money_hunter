@@ -120,10 +120,28 @@ class Engine:
         equity=self.equity_now(prices)
         self.peak=max(self.peak,equity);self.max_dd=max(self.max_dd,(self.peak-equity)/max(self.peak,1e-8))
         if record:self.equity.append([t,round(equity,6)])
+    def position_views(self):
+        """Estimate marked PnL of each open trade, consistent with equity."""
+        out=[]
+        for coin,p in self.positions.items():
+            mark=self.last_prices.get(coin,p["entry"])
+            gross=p["side"]*p["qty"]*(mark-p["entry"])
+            net=gross-p.get("entry_fee",0.)+p.get("funding",0.)
+            out.append({**p,"mark_price":mark,"gross_pnl":round(gross,8),
+                        "net_pnl":round(net,8),"notional":abs(p["qty"]*mark)})
+        return out
     def summary(self):
         e=self.equity_now(self.last_prices); wins=self.win_count; losses=self.losses
+        realized=self.gains-self.losses
+        marked=sum(p["net_pnl"] for p in self.position_views())
+        retained_pnl=sum(t["pnl"] for t in self.trades)
         return dict(strategy=self.name,label=PAPER_STRATEGIES[self.name],started_at=self.started_at,capital=self.cfg.capital,equity=round(e,4),
-          pnl=round(e-self.cfg.capital,4),roi_pct=round((e/self.cfg.capital-1)*100,4),
+          pnl=round(e-self.cfg.capital,4),realized_pnl=round(realized,8),
+          open_pnl=round(marked,8),cash_balance=round(self.balance,8),
+          accounting_delta=round(e-self.cfg.capital-realized-marked,8),
+          retained_trades=len(self.trades),retained_pnl=round(retained_pnl,8),
+          omitted_trades=max(0,self.closed_count-len(self.trades)),omitted_pnl=round(realized-retained_pnl,8),
+          roi_pct=round((e/self.cfg.capital-1)*100,4),
           trades=self.closed_count,wins=wins,win_rate=round(wins/self.closed_count*100,2) if self.closed_count else None,
           profit_factor=round(self.gains/losses,3) if losses else None,
           max_dd_pct=round(self.max_dd*100,4),fees=round(self.fees,4),funding=round(self.funding_pnl,4),
