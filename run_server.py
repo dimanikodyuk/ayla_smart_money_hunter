@@ -4,7 +4,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
-from ayla.live import Lab
+from ayla.live import Lab, VERSION
 from ayla.engine import Settings
 
 ROOT=Path(__file__).resolve().parent
@@ -16,19 +16,22 @@ async def lifespan(app):
     global LAB
     LAB=Lab(os.getenv("AYLA_DATA_DIR",str(ROOT/"data")),SNAP,
         Settings(capital=float(os.getenv("AYLA_CAPITAL","200")),order=float(os.getenv("AYLA_ORDER","25"))),
-        interval=max(60,int(os.getenv("AYLA_SCAN_INTERVAL","90"))))
+        interval=max(60,int(os.getenv("AYLA_SCAN_INTERVAL","90"))),
+        max_entry_age_seconds=max(1,int(os.getenv("AYLA_MAX_ENTRY_AGE_SECONDS","180"))))
     if os.getenv("AYLA_DISABLE_SCAN")!="1":LAB.start()
     yield
     LAB.close()
-app=FastAPI(title="Ayla Smart Money Hunter",version="1.0.0",lifespan=lifespan)
+app=FastAPI(title="Ayla Smart Money Hunter",version=VERSION,lifespan=lifespan)
 app.mount("/static",StaticFiles(directory=ROOT/"static"),name="static")
 @app.get("/",include_in_schema=False)
 def index():return FileResponse(ROOT/"static/index.html")
 @app.get("/api/health")
 def health():
-    return {"service":"ayla-smart-money-hunter","mode":"paper","version":"1.0.0","state":LAB.status["state"] if LAB else "starting"}
+    return {"service":"ayla-smart-money-hunter","mode":"paper","version":VERSION,"state":LAB.status["state"] if LAB else "starting"}
 @app.get("/api/paper")
 def paper():return LAB.view()
+@app.get("/api/intelligence")
+def intelligence():return LAB.intelligence()
 @app.get("/api/backtest")
 def report():
     if not REPORT.exists():raise HTTPException(404,"Backtest report missing")
@@ -36,7 +39,7 @@ def report():
 @app.get("/api/diagnostics")
 def diagnostics():
     d=LAB.view()
-    d.update(version="1.0.0",snapshot=SNAP.name,report=REPORT.name,interval_seconds=LAB.interval,real_trading=False)
+    d.update(intelligence=LAB.intelligence(),version=VERSION,snapshot=SNAP.name,report=REPORT.name,interval_seconds=LAB.interval,real_trading=False)
     return d
 @app.get("/api/diagnostics/download")
 def diag_download():
